@@ -250,8 +250,15 @@
                 type: 'Semua',
                 desc: '',
                 amount: '',
-                verification: 'Semua'
+                verification: 'Semua',
+                year: 'Semua'
             });
+            // Rekod yang ditanda untuk "Pindah Tahun Yuran" (key = txKey(tx))
+            const [selectedTx, setSelectedTx] = useState([]);
+            const [moveYear, setMoveYear] = useState(new Date().getFullYear());
+            const [movingYear, setMovingYear] = useState(false);
+            const [statsYear, setStatsYear] = useState(new Date().getFullYear()); // 'Semua' atau tahun
+            const [whatsappYear, setWhatsappYear] = useState(new Date().getFullYear());
 
             const [exportCols, setExportCols] = useState(EXPORT_COLUMNS.map(c => c.id));
             const [filters, setFilters] = useState({
@@ -1646,6 +1653,53 @@
                 }
             };
 
+            // Tahun YURAN sesuatu rekod (bayaran tu untuk tahun mana) — column
+            // 'TAHUN YURAN'; rekod lama yang kosong jatuh balik ke tahun
+            // Timestamp, paling awal TAHUN_MULA_SISTEM (bayaran yang masuk pada
+            // 2026 ialah bayaran awal 2027), kecuali row auto-bil. Sepadan dengan
+            // resolveTahunYuran_ di Code.gs.
+            const TAHUN_MULA_SISTEM = 2027;
+            const txYear = (tx) => {
+                const t = parseInt(tx['TAHUN YURAN'], 10);
+                if (t >= 2000 && t <= 2100) return t;
+                const yr = parseInt((tx.Timestamp || '').split(' ')[0].split('/')[2], 10) || null;
+                return (yr && tx['VERIFICATION'] !== 'BELUM BAYAR') ? Math.max(yr, TAHUN_MULA_SISTEM) : yr;
+            };
+            const txKey = (tx) => [tx._type, tx.Timestamp, tx.NAMA, tx.IC, tx.BULAN || ''].join('|');
+            // Row auto-bil ialah bil, bukan bayaran — tiada apa untuk dipindahkan.
+            const canMoveTx = (tx) => tx['VERIFICATION'] !== 'BELUM BAYAR';
+            const TAHUN_KINI = new Date().getFullYear();
+            const YURAN_YEARS = [TAHUN_KINI - 1, TAHUN_KINI, TAHUN_KINI + 1].filter(y => y >= TAHUN_MULA_SISTEM);
+
+            // Pindahkan rekod bertanda ke tahun yuran lain — guna kes: parent
+            // bayar yuran tahun depan pada hujung tahun ni.
+            const moveSelectedToYear = async () => {
+                const items = transactions.filter(t => selectedTx.includes(txKey(t)));
+                if (!items.length) return;
+                if (!window.confirm(`Pindahkan ${items.length} rekod bayaran ke tahun yuran ${moveYear}?\n\nTarikh, jumlah, bukti dan resit kekal. Boleh dipindahkan balik kalau tersilap.`)) return;
+                setMovingYear(true);
+                try {
+                    const response = await fetch(APPS_SCRIPT_URL, {
+                        method: 'POST',
+                        body: JSON.stringify({
+                            action: 'SET_PAYMENT_YEAR',
+                            token: currentUser.token,
+                            tahun: moveYear,
+                            items: items.map(t => ({ sheetType: t._type, timestamp: t.Timestamp, nama: t.NAMA, ic: t.IC || '', bulan: t.BULAN || '' }))
+                        })
+                    });
+                    const result = await response.json();
+                    if (result.result !== 'success') throw new Error(result.message || 'Gagal pindahkan rekod.');
+                    showToast(result.message);
+                    setSelectedTx([]);
+                    fetchData();
+                } catch (err) {
+                    showToast('Gagal pindah tahun: ' + err.message, 'error');
+                } finally {
+                    setMovingYear(false);
+                }
+            };
+
             const updateStatus = async (tx, newStatus) => {
                 if (!APPS_SCRIPT_URL) {
                     alert("Sila tetapkan APPS_SCRIPT_URL dalam kod index.html dahulu untuk membolehkan fungsi Edit!");
@@ -1707,12 +1761,16 @@
                         balMonthly = parseFloat((student['Yuran Bulanan'] || '0').replace(/[^0-9.-]+/g,""));
                     }
 
+                    // Yuran ni dikutip setiap tahun: baki = baki rekod terkini bagi
+                    // setiap tahun sampai tahun semasa, campur yuran penuh kalau
+                    // tahun semasa belum ada rekod. Bayaran awal tahun depan tak dikira.
                     let balReg = 0;
-                    if (regTxs.length > 0) {
-                         const latest = regTxs.sort((a, b) => parseDateString(b['Timestamp']) - parseDateString(a['Timestamp']))[0];
-                         balReg = parseFloat((latest['BAKI'] || '0').replace(/[^0-9.-]+/g,""));
-                    } else {
-                        balReg = parseFloat((student['Yuran Pendaftaran'] || '0').replace(/[^0-9.-]+/g,""));
+                    regTxs.sort((a, b) => parseDateString(b['Timestamp']) - parseDateString(a['Timestamp']));
+                    Array.from(new Set(regTxs.map(txYear))).filter(y => y <= TAHUN_KINI).forEach(y => {
+                        balReg += parseFloat((regTxs.find(t => txYear(t) === y)['BAKI'] || '0').replace(/[^0-9.-]+/g,"")) || 0;
+                    });
+                    if (!regTxs.some(t => txYear(t) === TAHUN_KINI)) {
+                        balReg += parseFloat((student['Yuran Pendaftaran'] || '0').replace(/[^0-9.-]+/g,"")) || 0;
                     }
 
                     const totalPaid = studentTxs.reduce((sum, tx) => {
@@ -1765,8 +1823,9 @@
                     const matchAmount = (tx['JUMLAH BAYARAN'] || '').toString().toLowerCase().includes(txFilters.amount.toLowerCase());
                     const txStatus = tx['VERIFICATION'] || 'PENDING';
                     const matchVer = txFilters.verification === 'Semua' || txStatus === txFilters.verification;
+                    const matchTxYear = txFilters.year === 'Semua' || txYear(tx) === parseInt(txFilters.year, 10);
 
-                    return matchDate && matchName && matchType && matchDesc && matchAmount && matchVer;
+                    return matchTxYear && matchDate && matchName && matchType && matchDesc && matchAmount && matchVer;
                 });
             }, [transactions, txFilters]);
 
@@ -1777,10 +1836,14 @@
 
             // Reset ke muka surat 1 bila-bila tapisan tukar (elak "stuck" di
             // muka surat lama yang dah tak relevan lepas tapis).
-            useEffect(() => { setTxPage(1); }, [txFilters]);
+            // Tanda pilihan pun dikosongkan — elak rekod yang dah tak nampak ikut dipindahkan.
+            useEffect(() => { setTxPage(1); setSelectedTx([]); }, [txFilters]);
             // Selamatkan diri kalau muka surat semasa jadi tak sah (cth: hasil
             // tapisan mengecil sehingga jumlah muka surat kurang dari sebelum ini).
             useEffect(() => { if (txPage > txTotalPages) setTxPage(txTotalPages); }, [txTotalPages]);
+
+            const txYears = useMemo(() => Array.from(new Set([...YURAN_YEARS, ...transactions.map(txYear)].filter(Boolean))).sort(), [transactions]);
+            const movableTx = useMemo(() => filteredTransactionsList.filter(canMoveTx), [filteredTransactionsList]);
 
             const paginatedTransactions = useMemo(() => {
                 const start = (txPage - 1) * TX_PER_PAGE;
@@ -1790,13 +1853,14 @@
             const stats = useMemo(() => {
                 const totalStudents = studentData.length;
                 const totalOutstanding = studentData.reduce((sum, student) => sum + (student.currentBalance > 0 ? student.currentBalance : 0), 0);
-                const totalCollection = transactions.reduce((sum, tx) => {
+                const yearTx = transactions.filter(tx => statsYear === 'Semua' || txYear(tx) === statsYear);
+                const totalCollection = yearTx.reduce((sum, tx) => {
                       const amount = parseFloat((tx['JUMLAH BAYARAN'] || '0').replace(/[^0-9.-]+/g,""));
                       return sum + (isNaN(amount) ? 0 : amount);
                 }, 0);
                 
                 const collectionByMonth = {};
-                transactions.forEach(tx => {
+                yearTx.forEach(tx => {
                     let month = tx['BULAN'];
                     if (!month || month.trim() === '') month = pendaftaranLabel;
                     const amount = parseFloat((tx['JUMLAH BAYARAN'] || '0').replace(/[^0-9.-]+/g,""));
@@ -1805,7 +1869,7 @@
                 });
 
                 return { totalStudents, totalCollection, totalOutstanding, collectionByMonth };
-            }, [studentData, transactions, pendaftaranLabel]);
+            }, [studentData, transactions, pendaftaranLabel, statsYear]);
 
             const classes = useMemo(() => ['Semua', ...Array.from(new Set(students.map(s => s['Kelas']).filter(Boolean)))], [students]);
             const branches = useMemo(() => {
@@ -1868,13 +1932,14 @@
                 setWhatsappModalStudent(student);
                 setWhatsappSelectedMonths([]);
                 setWhatsappIncludeReg(false);
+                setWhatsappYear(TAHUN_KINI);
                 setWhatsappPhoneChoice(0);
             };
 
             // Tanda visual sahaja (bukan block) — bantu admin tengok bulan mana
             // dah ada rekod bayaran VERIFIED sebelum tick untuk reminder.
             const isMonthPaid = (student, month) => {
-                return (student.transactions || []).some(t => t._type === 'Bulanan' && t['BULAN'] === month && t['VERIFICATION'] === 'VERIFIED');
+                return (student.transactions || []).some(t => t._type === 'Bulanan' && t['BULAN'] === month && txYear(t) === whatsappYear && t['VERIFICATION'] === 'VERIFIED');
             };
 
             const toggleWhatsappMonth = (month) => {
@@ -1900,7 +1965,7 @@
                 const monthsTotal = whatsappSelectedMonths.length * monthlyFee;
                 const total = monthsTotal + regFee;
 
-                let itemsList = whatsappSelectedMonths.map(m => `• Yuran Bulanan (${m}): ${formatRM(monthlyFee)}`).join('\n');
+                let itemsList = whatsappSelectedMonths.map(m => `• Yuran Bulanan (${m} ${whatsappYear}): ${formatRM(monthlyFee)}`).join('\n');
                 if (whatsappIncludeReg) {
                     itemsList += (itemsList ? '\n' : '') + `• ${pendaftaranLabel}: ${formatRM(regFee)}`;
                 }
@@ -2183,13 +2248,21 @@
                         {/* DASHBOARD VIEW */}
                         {view === 'dashboard' && (
                             <div className="space-y-6 fade-in">
-                                <div>
-                                    <h2 className="text-2xl font-bold text-slate-800">Analisis Kewangan</h2>
-                                    <p className="text-slate-500">Ringkasan kutipan yuran (Bulanan & {pendaftaranLabel}).</p>
+                                <div className="flex flex-wrap items-end justify-between gap-3">
+                                    <div>
+                                        <h2 className="text-2xl font-bold text-slate-800">Analisis Kewangan</h2>
+                                        <p className="text-slate-500">Ringkasan kutipan yuran (Bulanan & {pendaftaranLabel}).</p>
+                                    </div>
+                                    <label className="text-xs text-slate-400">Kutipan tahun yuran
+                                        <select className="ml-2 px-4 py-2 rounded-xl border border-slate-200 text-sm text-slate-600 bg-white outline-none focus:ring-2 focus:ring-sky-200" value={statsYear} onChange={e => setStatsYear(e.target.value === 'Semua' ? 'Semua' : parseInt(e.target.value, 10))}>
+                                            <option value="Semua">Semua Tahun</option>
+                                            {txYears.map(y => <option key={y} value={y}>{y}</option>)}
+                                        </select>
+                                    </label>
                                 </div>
                                 <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
                                     <StatCard title="Jumlah Pelajar" value={stats.totalStudents} subtext="Aktif mendaftar" color="border-purple-400" iconName="users" iconColorClass="purple-500" />
-                                    <StatCard title="Jumlah Kutipan" value={formatRM(stats.totalCollection)} subtext="Semua jenis yuran" color="border-teal-400" iconName="wallet" iconColorClass="teal-500" />
+                                    <StatCard title="Jumlah Kutipan" value={formatRM(stats.totalCollection)} subtext={statsYear === 'Semua' ? 'Semua jenis yuran, semua tahun' : 'Semua jenis yuran, tahun ' + statsYear} color="border-teal-400" iconName="wallet" iconColorClass="teal-500" />
                                     <StatCard title="Jumlah Baki Hutang" value={formatRM(stats.totalOutstanding)} subtext="Keseluruhan tunggakan pelajar" color="border-rose-400" iconName="alert-circle" iconColorClass="rose-500" />
                                 </div>
                                 <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
@@ -2780,7 +2853,7 @@
                                                                         <span className={`text-[10px] px-2 py-0.5 rounded border ${tx._type === 'Pendaftaran' ? 'border-purple-200 text-purple-700 bg-purple-50' : 'border-emerald-200 text-emerald-700 bg-emerald-50'}`}>
                                                                             {tx._type === 'Pendaftaran' ? pendaftaranLabel : tx._type}
                                                                         </span>
-                                                                        {tx.BULAN && <span className="font-bold text-slate-700">{tx.BULAN}</span>}
+                                                                        <span className="font-bold text-slate-700">{tx.BULAN} {txYear(tx)}</span>
                                                                     </div>
                                                                     <p className="text-xs text-slate-400 mt-1">{tx.Timestamp}</p>
                                                                 </div>
@@ -2825,21 +2898,45 @@
                                     <h2 className="text-2xl font-bold text-slate-800">Rekod Transaksi</h2>
                                     <p className="text-slate-500">Log pembayaran terkini (Disusun dari yang Paling Baharu hingga Terlama).</p>
                                 </div>
+                                {canDo('UPDATE_STATUS') && (
+                                    <div className="flex flex-wrap items-center gap-3 bg-white p-4 rounded-2xl shadow-sm border border-slate-100 text-sm text-slate-600">
+                                        <span className="font-semibold text-slate-700">Pindah Tahun Yuran</span>
+                                        <button onClick={() => setSelectedTx(movableTx.map(txKey))} disabled={!movableTx.length} className="px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 transition disabled:opacity-40">
+                                            Tanda semua hasil tapisan ({movableTx.length})
+                                        </button>
+                                        {selectedTx.length > 0 && (
+                                            <>
+                                                <button onClick={() => setSelectedTx([])} className="text-xs text-slate-400 hover:text-slate-600 underline">Kosongkan</button>
+                                                <span>{selectedTx.length} rekod ke tahun</span>
+                                                <select aria-label="Tahun yuran baharu" className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white" value={moveYear} onChange={e => setMoveYear(parseInt(e.target.value, 10))}>
+                                                    {YURAN_YEARS.map(y => <option key={y} value={y}>{y}</option>)}
+                                                </select>
+                                                <button onClick={moveSelectedToYear} disabled={movingYear} className="px-4 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-700 text-white font-semibold transition disabled:opacity-60">
+                                                    {movingYear ? 'Memindahkan...' : 'Pindahkan'}
+                                                </button>
+                                            </>
+                                        )}
+                                        {selectedTx.length === 0 && <span className="text-xs text-slate-400">Tapis dulu, kemudian tanda rekod yang sebenarnya untuk tahun lain.</span>}
+                                    </div>
+                                )}
                                 <div className="bg-white rounded-2xl shadow-sm border border-slate-100 overflow-hidden">
                                     <div className="overflow-x-auto">
                                         <table className="w-full text-left border-collapse">
                                             <thead>
                                                 <tr className="bg-slate-50 text-slate-500 text-xs uppercase tracking-wider border-b border-slate-100">
+                                                    {canDo('UPDATE_STATUS') && <th className="p-4 w-8"></th>}
                                                     <th className="p-4 font-semibold">Tarikh (Terkini)</th>
                                                     <th className="p-4 font-semibold">Nama Pelajar</th>
                                                     <th className="p-4 font-semibold">Jenis</th>
                                                     <th className="p-4 font-semibold">Keterangan</th>
+                                                    <th className="p-4 font-semibold">Tahun Yuran</th>
                                                     <th className="p-4 font-semibold">Jumlah</th>
                                                     <th className="p-4 font-semibold">Verification</th>
                                                     <th className="p-4 font-semibold text-center">Resit</th>
                                                 </tr>
                                                 {/* --- Barisan Tapis (Filter Row) --- */}
                                                 <tr className="bg-slate-50/50 border-b border-slate-200">
+                                                    {canDo('UPDATE_STATUS') && <th></th>}
                                                     <th className="px-2 py-2">
                                                         <input type="text" placeholder="Tapis Tarikh..." className="w-full px-2 py-1 text-xs border rounded-md focus:ring-1 focus:ring-sky-500 outline-none font-normal" value={txFilters.date} onChange={e => setTxFilters({...txFilters, date: e.target.value})} />
                                                     </th>
@@ -2857,6 +2954,12 @@
                                                         <input type="text" placeholder="Bulan..." className="w-full px-2 py-1 text-xs border rounded-md focus:ring-1 focus:ring-sky-500 outline-none font-normal" value={txFilters.desc} onChange={e => setTxFilters({...txFilters, desc: e.target.value})} />
                                                     </th>
                                                     <th className="px-2 py-2">
+                                                        <select aria-label="Tapis tahun yuran" className="w-full px-2 py-1 text-xs border rounded-md focus:ring-1 focus:ring-sky-500 outline-none font-normal bg-white" value={txFilters.year} onChange={e => setTxFilters({...txFilters, year: e.target.value})}>
+                                                            <option value="Semua">Semua Tahun</option>
+                                                            {txYears.map(y => <option key={y} value={y}>{y}</option>)}
+                                                        </select>
+                                                    </th>
+                                                    <th className="px-2 py-2">
                                                         <input type="text" placeholder="RM..." className="w-full px-2 py-1 text-xs border rounded-md focus:ring-1 focus:ring-sky-500 outline-none font-normal" value={txFilters.amount} onChange={e => setTxFilters({...txFilters, amount: e.target.value})} />
                                                     </th>
                                                     <th className="px-2 py-2">
@@ -2869,7 +2972,7 @@
                                                         </select>
                                                     </th>
                                                     <th className="px-2 py-2 text-center">
-                                                        <button onClick={() => setTxFilters({date: '', name: '', type: 'Semua', desc: '', amount: '', verification: 'Semua'})} className="text-[10px] bg-slate-200 hover:bg-slate-300 text-slate-700 px-3 py-1.5 rounded-md font-semibold transition shadow-sm w-full" title="Reset Filters">
+                                                        <button onClick={() => setTxFilters({date: '', name: '', type: 'Semua', desc: '', amount: '', verification: 'Semua', year: 'Semua'})} className="text-[10px] bg-slate-200 hover:bg-slate-300 text-slate-700 px-3 py-1.5 rounded-md font-semibold transition shadow-sm w-full" title="Reset Filters">
                                                             Reset
                                                         </button>
                                                     </th>
@@ -2887,6 +2990,11 @@
 
                                                     return (
                                                         <tr key={i} className="hover:bg-slate-50 transition">
+                                                            {canDo('UPDATE_STATUS') && (
+                                                                <td className="p-4">
+                                                                    {canMoveTx(tx) && <input type="checkbox" aria-label={'Tanda ' + tx.NAMA} checked={selectedTx.includes(txKey(tx))} onChange={() => setSelectedTx(prev => prev.includes(txKey(tx)) ? prev.filter(k => k !== txKey(tx)) : [...prev, txKey(tx)])} />}
+                                                                </td>
+                                                            )}
                                                             <td className="p-4 whitespace-nowrap text-xs">{tx.Timestamp}</td>
                                                             <td className="p-4 font-medium">{tx.NAMA}</td>
                                                             <td className="p-4">
@@ -2895,6 +3003,7 @@
                                                                 </span>
                                                             </td>
                                                             <td className="p-4 text-slate-500">{tx.BULAN || tx['JENIS YURAN'] || '-'}</td>
+                                                            <td className="p-4 text-slate-500">{txYear(tx) || '-'}</td>
                                                             <td className="p-4 font-bold text-emerald-600">{tx['JUMLAH BAYARAN']}</td>
                                                             <td className="p-4">
                                                                 {isUpdating ? (
@@ -2941,7 +3050,7 @@
                                                 })}
                                                 {filteredTransactionsList.length === 0 && (
                                                     <tr>
-                                                        <td colSpan="7" className="p-8 text-center text-slate-400">
+                                                        <td colSpan="9" className="p-8 text-center text-slate-400">
                                                             Tiada data transaksi dijumpai mengikut tapisan anda.
                                                         </td>
                                                     </tr>
@@ -4023,7 +4132,12 @@
                                     </div>
 
                                     <div>
-                                        <label className="block text-xs font-bold text-slate-600 mb-2">Bulan tertunggak (boleh pilih lebih dari satu)</label>
+                                        <div className="flex items-center justify-between mb-2">
+                                            <label className="text-xs font-bold text-slate-600">Bulan tertunggak (boleh pilih lebih dari satu)</label>
+                                            <select aria-label="Tahun yuran" className="px-2 py-1 text-xs border border-slate-200 rounded-lg bg-white" value={whatsappYear} onChange={e => { setWhatsappYear(parseInt(e.target.value, 10)); setWhatsappSelectedMonths([]); }}>
+                                                {YURAN_YEARS.map(y => <option key={y} value={y}>{y}</option>)}
+                                            </select>
+                                        </div>
                                         <div className="grid grid-cols-4 gap-2">
                                             {MONTHS_12.map(m => {
                                                 const paid = isMonthPaid(whatsappModalStudent, m);

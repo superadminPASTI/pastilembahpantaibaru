@@ -1,7 +1,7 @@
 // config.js — FAIL KHAS CLIENT INI SAHAJA.
 //
 // index.html (fail utama) DIKONGSI SAMA untuk semua client PASTI — jangan
-// edit terus, copy versi terkini dari repo master bila Dr Ruz kemaskini
+// edit terus, copy versi terkini dari repo master bila Ruz kemaskini
 // fitur/fix bug. Fail config.js ni TIDAK akan tertimpa oleh proses copy
 // tu (ia bukan sebahagian index.html), jadi client tetap kekal guna URL
 // Apps Script sendiri walaupun index.html diganti dengan versi terbaru.
