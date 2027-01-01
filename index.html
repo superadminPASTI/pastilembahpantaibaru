@@ -1001,83 +1001,46 @@
             }
         }
 
+        // Kiraan satu kumpulan rekod (bulan + tahun, atau Yuran Tahunan + tahun).
+        // Peraturan SAMA dengan statusKumpulan_ di Code.gs: REJECTED & bil tak
+        // dikira, dan PAID hanya bila jumlah yang VERIFIED cukup yuran.
+        function kiraYuran(logs, yuranSemasa) {
+            let stdFee = yuranSemasa, disahkan = 0, menunggu = 0;
+            logs.forEach(l => {
+                const kadar = parseCurrency(l['KADAR YURAN']);
+                if (kadar > 0) stdFee = Math.min(stdFee, kadar);
+                const v = (l['VERIFICATION'] || 'PENDING').toString().trim().toUpperCase();
+                const jumlah = parseCurrency(l['JUMLAH BAYARAN'] || l['Jumlah Bayaran']);
+                if (v === 'VERIFIED') disahkan += jumlah;
+                if (v === 'PENDING') menunggu += jumlah;
+            });
+            const totalPaid = disahkan + menunggu;
+            const balance = Math.max(0, stdFee - totalPaid);
+            const status = disahkan >= stdFee - 0.5 ? 'PAID' : (balance <= 0.5 ? 'AWAITING' : 'OUTSTANDING');
+            const terakhir = logs[logs.length - 1];
+            const ditolak = !!terakhir && (terakhir['VERIFICATION'] || '').toString().trim().toUpperCase() === 'REJECTED';
+            const resit = logs.find(l => (l['VERIFICATION'] || '').toString().toUpperCase() === 'VERIFIED' && l['Resit']);
+            return { stdFee, totalPaid, balance, status, ditolak, receiptUrl: resit ? resit['Resit'] : '' };
+        }
+
         function renderGrid() {
             // 1. RENDER KAD PENDAFTARAN
             regCardContainer.innerHTML = '';
-            
-            const stdRegFee = parseCurrency(searchResult['Yuran Pendaftaran']);
-            
-            const regLogs = studentRegLogs.filter(l => getLogYear(l) === selectedYear);
-            const totalRegPaid = regLogs.reduce((sum, l) => {
-                const val = l['JUMLAH BAYARAN'] || l['Jumlah Bayaran'];
-                return sum + parseCurrency(val);
-            }, 0);
-            
-            const regBalance = Math.max(0, stdRegFee - totalRegPaid);
-            let regStatus = 'OUTSTANDING';
-
-            // Menyelaraskan status untuk membaca dari VERIFICATION
-            const hasRegVerified = regLogs.some(l => {
-                const s = (l['VERIFICATION'] || l['STATUS'] || l['Status'] || '').toLowerCase().trim();
-                return ['paid', 'lulus', 'selesai', 'verified', 'approved'].includes(s);
-            });
-
-            if (stdRegFee === 0) {
-                 regStatus = 'PAID';
-            } else if (hasRegVerified) {
-                regStatus = 'PAID';
-            } else if (regBalance <= 0.5) {
-                regStatus = 'AWAITING';
-            } else {
-                regStatus = 'OUTSTANDING';
-            }
-
-            const regReceiptLog = regLogs.find(l => (l['VERIFICATION'] || '').toString().toUpperCase() === 'VERIFIED' && l['Resit']);
-            const regReceiptUrl = regReceiptLog ? regReceiptLog['Resit'] : '';
-            const regDiv = createCardElement("Pendaftaran", regStatus, true);
-            regDiv.addEventListener('click', () => openModal("Pendaftaran", regStatus, {totalPaid: totalRegPaid, stdFee: stdRegFee, balance: regBalance}, regReceiptUrl));
+            const reg = kiraYuran(studentRegLogs.filter(l => getLogYear(l) === selectedYear), parseCurrency(searchResult['Yuran Pendaftaran']));
+            const regDiv = createCardElement("Pendaftaran", reg.status, true);
+            regDiv.addEventListener('click', () => openModal("Pendaftaran", reg.status, reg, reg.receiptUrl));
             regCardContainer.appendChild(regDiv);
-
 
             // 2. RENDER GRID BULANAN
             monthGrid.innerHTML = '';
-            const stdFee = parseCurrency(searchResult['Yuran Bulanan']);
-
+            const yuranBulanan = parseCurrency(searchResult['Yuran Bulanan']);
             months.forEach(month => {
-                const logs = studentLogs.filter(l => {
+                const info = kiraYuran(studentLogs.filter(l => {
                     const lb = l['BULAN'] || l['Bulan'];
                     return lb && lb.toLowerCase().trim() === month.toLowerCase() && getLogYear(l) === selectedYear;
-                });
-
-                const totalPaid = logs.reduce((sum, l) => {
-                    const val = l['JUMLAH BAYARAN'] || l['Jumlah Bayaran'];
-                    return sum + parseCurrency(val);
-                }, 0);
-
-                const balance = Math.max(0, stdFee - totalPaid);
-                
-                let status = 'OUTSTANDING';
-
-                // Menyelaraskan status untuk membaca dari VERIFICATION
-                const hasVerified = logs.some(l => {
-                    const s = (l['VERIFICATION'] || l['STATUS'] || l['Status'] || '').toLowerCase().trim();
-                    return ['paid', 'lulus', 'selesai', 'verified', 'approved'].includes(s);
-                });
-
-                if (stdFee === 0) {
-                    status = 'PAID';
-                } else if (hasVerified) {
-                    status = 'PAID';
-                } else if (balance <= 0.5) {
-                    status = 'AWAITING';
-                } else {
-                    status = 'OUTSTANDING';
-                }
-
-                const receiptLog = logs.find(l => (l['VERIFICATION'] || '').toString().toUpperCase() === 'VERIFIED' && l['Resit']);
-                const receiptUrl = receiptLog ? receiptLog['Resit'] : '';
-                const div = createCardElement(month.substring(0,3), status, false);
-                div.addEventListener('click', () => openModal(month, status, {totalPaid, stdFee, balance}, receiptUrl));
+                }), yuranBulanan);
+                const div = createCardElement(month.substring(0,3), info.status, false);
+                div.addEventListener('click', () => openModal(month, info.status, info, info.receiptUrl));
                 monthGrid.appendChild(div);
             });
             
@@ -1153,7 +1116,8 @@
             } else {
                 iconHtml = '<div class="w-20 h-20 bg-red-100 rounded-full flex items-center justify-center text-red-600 shadow-inner"><i data-lucide="x-circle" class="w-10 h-10"></i></div>';
                 title = "Belum Dijelaskan";
-                text = `<p class="text-red-500 text-sm font-medium">Sila jelaskan bayaran segera</p>`;
+                text = `<p class="text-red-500 text-sm font-medium">${stats.ditolak ? 'Bayaran terakhir ditolak. Sila semak dan hantar semula.'
+                    : (stats.totalPaid > 0 ? 'Baru dibayar sebahagian. Sila jelaskan bakinya.' : 'Sila jelaskan bayaran segera')}</p>`;
                 payBalanceBtn.classList.remove('hidden');
                 payBalanceText.innerText = `Bayar Baki (RM ${stats.balance.toFixed(2)})`;
                 payBalanceBtn.onclick = () => {
@@ -1256,7 +1220,7 @@
                 const statusClass = status === 'VERIFIED' ? 'bg-green-100 text-green-700' : (status === 'REJECTED' ? 'bg-red-100 text-red-700' : 'bg-yellow-100 text-yellow-700');
                 const jenis = l['_type'] === 'Pendaftaran' ? pendaftaranLabel : (l['BULAN'] || l['Bulan'] || 'Bulanan');
                 const jumlah = parseCurrency(l['JUMLAH BAYARAN'] || l['Jumlah Bayaran']);
-                const resitUrl = l['Resit'] || '';
+                const resitUrl = status === 'VERIFIED' ? (l['Resit'] || '') : ''; // resit bayaran yang ditolak tak sah
                 const resitCell = resitUrl
                     ? `<button type="button" onclick="openReceiptModal('${resitUrl}', 'Resit Rasmi')" class="text-emerald-600 hover:text-emerald-800"><i data-lucide="file-check" class="w-4 h-4 inline"></i></button>`
                     : '<span class="text-slate-300">-</span>';
